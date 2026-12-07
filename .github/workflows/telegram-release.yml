@@ -29,9 +29,11 @@ on:
 permissions:
   contents: write   # serve per scrivere .github/telegram-sent/<tag>.json
 
-# Un avviso alla volta per tag: gli eventi possono arrivare insieme, chi arriva dopo trova il registro e non reinvia.
+# Una esecuzione alla volta per tag. Un solo «gh release edit» (promozione) genera insieme
+# «released» ed «edited»: la seconda esecuzione aspetta la prima, poi rilegge il registro dal
+# ramo attuale e non reinvia.
 concurrency:
-  group: telegram-release-${{ github.event.release.tag_name || inputs.tag }}
+  group: telegram-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:

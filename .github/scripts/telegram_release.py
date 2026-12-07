@@ -194,25 +194,30 @@ def read_marker(tag):
 
 
 def write_marker(tag, data, sha=None):
-    body = {
-        "message": "Avviso Telegram inviato: %s" % tag,
-        "content": base64.b64encode((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode(),
-        "branch": _branch(),
-    }
-    if sha:
-        body["sha"] = sha
+    """Scrive il registro sul ramo attuale. Se il ramo è cambiato nel frattempo (409/422)
+    rilegge lo stato attuale e riprova: al massimo 3 volte dopo il primo tentativo."""
+    content = base64.b64encode((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode()
     last = None
     for attempt in range(4):
+        if attempt:
+            time.sleep(5)
+            try:
+                sha = read_marker(tag)[1]  # stato attuale del ramo, non quello di prima
+            except Stop as e:
+                last = str(e)
+                continue
+        body = {"message": "Avviso Telegram inviato: %s" % tag, "content": content, "branch": _branch()}
+        if sha:
+            body["sha"] = sha
         try:
             _github("contents/" + marker_path(tag), method="PUT", payload=body)
             return
         except urllib.error.HTTPError as e:
             last = "GitHub HTTP %s" % e.code
-            if e.code not in (409, 500, 502, 503):
+            if e.code not in (409, 422, 500, 502, 503):
                 break
         except Exception as e:
             last = type(e).__name__
-        time.sleep(5)
     raise Stop(last or "errore sconosciuto")
 
 
@@ -302,6 +307,9 @@ def run():
     if skip:
         print("%s: nessun avviso." % skip)
         return
+    # Registro riletto dal ramo ATTUALE subito prima di inviare: se un'altra esecuzione
+    # (stesso tag, evento arrivato insieme) ha già inviato, qui lo si vede.
+    sent, sha = read_marker(tag)
     if sent is not None and not force:
         print("Avviso di %s già inviato (message_id %s): nessun invio." % (tag, sent.get("message_id")))
         return
