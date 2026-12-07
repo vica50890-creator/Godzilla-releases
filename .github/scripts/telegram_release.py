@@ -119,11 +119,15 @@ def build_message(release):
     url = release.get("html_url") or ""
     header = "<b>Godzilla v%s è disponibile</b>" % html.escape(version, quote=False)
     units = markdown_to_units(clean_notes(release.get("body"), version))
-    full = "\n".join([header, ""] + units + [""] if units else [header, ""]) + "\n" + FOOTER
+    # link diretto al setup (.exe) della release, se c'è
+    setup = next((a.get("browser_download_url") for a in release.get("assets") or []
+                  if a.get("name", "").lower().endswith(".exe") and a.get("browser_download_url")), None)
+    tail = (["Scarica il setup: " + html.escape(setup, quote=False)] if setup else []) + [FOOTER]
+    full = "\n".join([header, ""] + (units + [""] if units else []) + tail)
     if len(full) <= MAX_LEN:
         return full
     more = '… <a href="%s">Leggi tutte le note</a>' % url
-    budget = MAX_LEN - len(header) - len(FOOTER) - len(more) - 6
+    budget = MAX_LEN - len(header) - len("\n".join(tail)) - len(more) - 6
     kept, used = [], 0
     for u in units:
         if used + len(u) + 1 > budget:
@@ -132,7 +136,7 @@ def build_message(release):
         used += len(u) + 1
     while kept and kept[-1] == "":
         kept.pop()
-    return "\n".join([header, ""] + kept + ["", more, "", FOOTER])
+    return "\n".join([header, ""] + kept + ["", more, ""] + tail)
 
 
 def to_plain(text):
