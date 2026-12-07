@@ -1,8 +1,9 @@
 name: Avviso Telegram nuova versione
 
 # Ogni release che diventa «latest» genera un avviso nel gruppo Telegram, una sola volta.
-#  - parte quando una release viene pubblicata (published) e quando una pre-release
-#    viene promossa a release (released);
+#  - parte quando una release viene pubblicata (published), quando una pre-release viene
+#    promossa a release (released) e quando una release viene modificata (edited: copre
+#    il caso di una release che diventa «latest» solo cambiando la spunta);
 #  - invia solo se quel tag è davvero la «latest»: bozze, pre-release e release non-latest no;
 #  - dopo l'invio scrive .github/telegram-sent/<tag>.json: se il file c'è già non reinvia;
 #  - se l'invio fallisce il workflow fallisce con il motivo (arriva la mail di GitHub).
@@ -10,7 +11,7 @@ name: Avviso Telegram nuova versione
 
 on:
   release:
-    types: [published, released]
+    types: [published, released, edited]
   workflow_dispatch:
     inputs:
       tag:
@@ -28,7 +29,7 @@ on:
 permissions:
   contents: write   # serve per scrivere .github/telegram-sent/<tag>.json
 
-# Un avviso alla volta: published e released arrivano insieme, il secondo trova il registro e non reinvia.
+# Un avviso alla volta per tag: gli eventi possono arrivare insieme, chi arriva dopo trova il registro e non reinvia.
 concurrency:
   group: telegram-release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
