@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Avviso su Telegram quando esce una release di Godzilla.
+"""Avviso su Telegram quando una release di Godzilla diventa «latest».
 
 Variabili d'ambiente:
   TAG                  tag della release (es. v2.2.27)
   GITHUB_REPOSITORY    owner/repo
-  GITHUB_TOKEN         token per leggere le release
-  TELEGRAM_BOT_TOKEN   token del bot (mai stampato)
+  GITHUB_TOKEN         token per leggere le release e scrivere il registro degli invii
+  DEFAULT_BRANCH       ramo su cui sta il registro (default: main)
+  TELEGRAM_BOT_TOKEN   token del bot (mai stampato; non serve in prova)
   TELEGRAM_CHAT_ID     ID del gruppo
-  DRY_RUN=true         stampa il testo senza inviarlo
+  DRY_RUN=true         prova: stampa il testo senza inviarlo
+  FORCE=true           reinvia anche se l'avviso risulta già inviato
 
-Invia solo se la release non è bozza, non è pre-release ed è la «latest».
+Regole:
+  - invia solo se il tag non è bozza, non è pre-release ed è la «latest» (API releases/latest);
+  - una sola volta per tag: dopo l'invio scrive .github/telegram-sent/<tag>.json
+    (versione + message_id); se il file c'è già non invia (salvo FORCE);
+  - se l'invio fallisce esce con errore e motivo, e non scrive il file.
 """
+import base64
 import html
 import json
 import os
@@ -143,9 +150,15 @@ def to_plain(text):
     return html.unescape(re.sub(r"<[^>]+>", "", text))
 
 
-def _github(path):
+class Stop(Exception):
+    """Errore con un motivo chiaro: fa fallire il workflow."""
+
+
+def _github(path, method="GET", payload=None):
     req = urllib.request.Request(
         "https://api.github.com/repos/%s/%s" % (os.environ["GITHUB_REPOSITORY"], path),
+        data=json.dumps(payload).encode() if payload is not None else None,
+        method=method,
         headers={
             "Accept": "application/vnd.github+json",
             "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
@@ -155,6 +168,52 @@ def _github(path):
     )
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
+
+
+def _branch():
+    return os.environ.get("DEFAULT_BRANCH", "").strip() or "main"
+
+
+def marker_path(tag):
+    return ".github/telegram-sent/%s.json" % tag
+
+
+def read_marker(tag):
+    """Registro dell'invio per questo tag: (dati, sha) oppure (None, None) se non c'è."""
+    try:
+        info = _github("contents/%s?ref=%s" % (marker_path(tag), _branch()))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, None
+        raise Stop("non riesco a leggere il registro degli invii (GitHub HTTP %s)" % e.code)
+    try:
+        data = json.loads(base64.b64decode(info["content"]).decode("utf-8"))
+    except Exception:
+        data = {}
+    return data, info["sha"]
+
+
+def write_marker(tag, data, sha=None):
+    body = {
+        "message": "Avviso Telegram inviato: %s" % tag,
+        "content": base64.b64encode((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode(),
+        "branch": _branch(),
+    }
+    if sha:
+        body["sha"] = sha
+    last = None
+    for attempt in range(4):
+        try:
+            _github("contents/" + marker_path(tag), method="PUT", payload=body)
+            return
+        except urllib.error.HTTPError as e:
+            last = "GitHub HTTP %s" % e.code
+            if e.code not in (409, 500, 502, 503):
+                break
+        except Exception as e:
+            last = type(e).__name__
+        time.sleep(5)
+    raise Stop(last or "errore sconosciuto")
 
 
 def _telegram(token, payload):
@@ -173,52 +232,108 @@ def _telegram(token, payload):
         except Exception:
             return {"ok": False, "error_code": e.code, "description": "errore HTTP"}
     except Exception as e:
-        return {"ok": False, "description": type(e).__name__}
+        return {"ok": False, "description": "rete: " + type(e).__name__}
 
 
 def send(text):
-    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-    chat = os.environ["TELEGRAM_CHAT_ID"].strip()
+    """Invia al gruppo e restituisce il message_id. Se fallisce: Stop con il motivo."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat:
+        raise Stop("manca il segreto %s" % ("TELEGRAM_BOT_TOKEN" if not token else "TELEGRAM_CHAT_ID"))
     base = {"chat_id": chat, "link_preview_options": {"is_disabled": True}}
     r = _telegram(token, dict(base, text=text, parse_mode="HTML"))
     if not r.get("ok") and r.get("error_code") == 400 and "parse" in str(r.get("description", "")).lower():
         print("Formattazione rifiutata da Telegram: invio come testo semplice.")
         r = _telegram(token, dict(base, text=to_plain(text)[:4096]))
     if not r.get("ok"):
-        print("Invio fallito: %s %s" % (r.get("error_code"), r.get("description")))
-        return False
-    print("Messaggio inviato (id %s)." % r["result"]["message_id"])
-    return True
+        raise Stop("Telegram ha rifiutato l'invio: %s %s" % (r.get("error_code") or "", r.get("description")))
+    return r["result"]["message_id"]
+
+
+def why_not(release, tag, patient):
+    """Motivo per cui il tag NON va annunciato, oppure None se è la «latest»."""
+    if release.get("draft"):
+        return "%s è una bozza" % tag
+    if release.get("prerelease"):
+        return "%s è una pre-release" % tag
+    latest = None
+    for attempt in range(4 if patient else 1):
+        if attempt:
+            time.sleep(10)  # subito dopo la pubblicazione «latest» può arrivare con qualche secondo di ritardo
+        try:
+            latest = _github("releases/latest").get("tag_name")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise Stop("non riesco a leggere la release «latest» (GitHub HTTP %s)" % e.code)
+            latest = None
+        if latest == tag:
+            return None
+    return "%s non è la release «latest» (latest = %s)" % (tag, latest)
+
+
+def run():
+    tag = os.environ["TAG"].strip()
+    dry = os.environ.get("DRY_RUN", "").strip().lower() == "true"
+    force = os.environ.get("FORCE", "").strip().lower() == "true"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", tag):
+        raise Stop("tag non valido: %r" % tag)
+    try:
+        release = _github("releases/tags/" + tag)
+    except urllib.error.HTTPError as e:
+        raise Stop("release %s non trovata (GitHub HTTP %s)" % (tag, e.code))
+    skip = why_not(release, tag, patient=not dry)
+    sent, sha = read_marker(tag)
+    text = build_message(release)
+
+    if dry:
+        print("PROVA SENZA INVIO per %s." % tag)
+        if skip:
+            print("Esito di un invio vero: NESSUN INVIO, %s." % skip)
+        elif sent is not None and not force:
+            print("Esito di un invio vero: NESSUN INVIO, avviso già inviato (message_id %s)." % sent.get("message_id"))
+        elif sent is not None:
+            print("Esito di un invio vero: REINVIO forzato (già inviato, message_id %s)." % sent.get("message_id"))
+        else:
+            print("Esito di un invio vero: INVIO al gruppo.")
+        print("Testo (%d caratteri):\n%s" % (len(text), text))
+        return
+
+    if skip:
+        print("%s: nessun avviso." % skip)
+        return
+    if sent is not None and not force:
+        print("Avviso di %s già inviato (message_id %s): nessun invio." % (tag, sent.get("message_id")))
+        return
+
+    message_id = send(text)
+    print("Messaggio inviato (message_id %s, %d caratteri)." % (message_id, len(text)))
+    record = {
+        "tag": tag,
+        "version": tag[1:] if tag[:1] in ("v", "V") else tag,
+        "message_id": message_id,
+        "sent_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    if sent is not None:
+        record["previous_message_ids"] = (sent.get("previous_message_ids") or []) + [sent.get("message_id")]
+    try:
+        write_marker(tag, record, sha)
+    except Stop as e:
+        raise Stop(
+            "avviso INVIATO (message_id %s) ma NON registrato in %s (%s). "
+            "Non rilanciare: aggiungi il file a mano, altrimenti il prossimo avvio lo reinvia."
+            % (message_id, marker_path(tag), e)
+        )
+    print("Registrato in %s." % marker_path(tag))
 
 
 def main():
-    tag = os.environ["TAG"].strip()
-    dry = os.environ.get("DRY_RUN", "").strip().lower() == "true"
-    release = _github("releases/tags/" + tag)
-    if release.get("draft"):
-        print("%s è una bozza: nessun avviso." % tag)
-        return 0
-    if release.get("prerelease"):
-        print("%s è una pre-release: nessun avviso." % tag)
-        return 0
-    latest = None
-    for attempt in range(4):  # subito dopo la pubblicazione «latest» può arrivare con qualche secondo di ritardo
-        try:
-            latest = _github("releases/latest").get("tag_name")
-        except urllib.error.HTTPError:
-            latest = None
-        if latest == tag:
-            break
-        time.sleep(10)
-    if latest != tag:
-        print("%s non è la release «latest» (latest = %s): nessun avviso." % (tag, latest))
-        return 0
-    text = build_message(release)
-    print("Lunghezza del messaggio: %d caratteri." % len(text))
-    if dry:
-        print("PROVA SENZA INVIO. Testo:\n" + text)
-        return 0
-    return 0 if send(text) else 1
+    try:
+        run()
+    except Stop as e:
+        print("::error title=Avviso Telegram NON riuscito::%s" % e)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

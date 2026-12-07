@@ -1,12 +1,16 @@
 name: Avviso Telegram nuova versione
 
-# Quando una release viene pubblicata come «latest» manda l'avviso al gruppo Telegram.
-# Bozze e pre-release non vengono inviate.
-# Avvio a mano: serve per provare (di default NON invia, stampa solo il testo nel log).
+# Ogni release che diventa «latest» genera un avviso nel gruppo Telegram, una sola volta.
+#  - parte quando una release viene pubblicata (published) e quando una pre-release
+#    viene promossa a release (released);
+#  - invia solo se quel tag è davvero la «latest»: bozze, pre-release e release non-latest no;
+#  - dopo l'invio scrive .github/telegram-sent/<tag>.json: se il file c'è già non reinvia;
+#  - se l'invio fallisce il workflow fallisce con il motivo (arriva la mail di GitHub).
+# Avvio a mano: di default è solo una prova (stampa il testo, non usa il token del bot).
 
 on:
   release:
-    types: [published]
+    types: [published, released]
   workflow_dispatch:
     inputs:
       tag:
@@ -16,29 +20,37 @@ on:
         description: "Solo prova: stampa il testo senza inviarlo"
         type: boolean
         default: true
+      force:
+        description: "Reinvia anche se l'avviso risulta già inviato"
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write   # serve per scrivere .github/telegram-sent/<tag>.json
 
+# Un avviso alla volta: published e released arrivano insieme, il secondo trova il registro e non reinvia.
 concurrency:
-  group: telegram-release
+  group: telegram-release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:
   avviso:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.event_name == 'workflow_dispatch' || (!github.event.release.prerelease && !github.event.release.draft)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github/scripts
+          persist-credentials: false
       - name: Invia l'avviso
         env:
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GITHUB_TOKEN: ${{ github.token }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # in prova il token del bot non viene nemmeno passato
+          TELEGRAM_BOT_TOKEN: ${{ (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && secrets.TELEGRAM_BOT_TOKEN || '' }}
+          TELEGRAM_CHAT_ID: ${{ (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && secrets.TELEGRAM_CHAT_ID || '' }}
         run: python3 .github/scripts/telegram_release.py
