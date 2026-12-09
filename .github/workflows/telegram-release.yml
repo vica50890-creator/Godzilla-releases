@@ -1,5 +1,6 @@
 name: Avviso Telegram nuova versione
 
+# OGGI SPENTO: vedi «INTERRUTTORE» sul job. Quando è acceso:
 # Ogni release che diventa «latest» genera un avviso nel gruppo Telegram, una sola volta.
 #  - parte quando una release viene pubblicata (published), quando una pre-release viene
 #    promossa a release (released) e quando una release viene modificata (edited: copre
@@ -38,6 +39,13 @@ concurrency:
 
 jobs:
   avviso:
+    # INTERRUTTORE (decisione del 09/12/2026): l'avviso automatico è SPENTO.
+    # Parte da solo, alla pubblicazione di una release, soltanto se la variabile del repo
+    # AVVISO_TELEGRAM vale «acceso» (Settings > Secrets and variables > Actions > Variables).
+    # Senza la variabile, o con un altro valore, la release non genera nessun messaggio.
+    # L'avvio a mano (Run workflow, con dry_run per la sola prova) funziona sempre.
+    # Per riaccendere: creare la variabile AVVISO_TELEGRAM = acceso. Il codice non cambia.
+    if: github.event_name == 'workflow_dispatch' || vars.AVVISO_TELEGRAM == 'acceso'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
