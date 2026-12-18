@@ -115,7 +115,8 @@ def clean_notes(body, version):
         lines = lines[1:]
     while lines and not lines[-1].strip():
         lines.pop()
-    if lines and "Aggiorna Programma" in lines[-1]:
+    # solo la riga breve di chiusura: un paragrafo con altre indicazioni (es. v2.2.56) resta
+    if lines and "Aggiorna Programma" in lines[-1] and len(lines[-1]) <= 120:
         lines.pop()
     return "\n".join(lines).strip()
 
